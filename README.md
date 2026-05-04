@@ -60,9 +60,6 @@ Despite increasing the worker pool to 4 and 8 threads, the total parallel speedu
 ### The Impact of the Sequential Tail
 In a Transformer DAG, while the parallel attention heads branch out widely (allowing multiple threads to work concurrently), they must eventually be combined (fanned-in) for final operations like layer normalization or projection matrices. These final operations form a strictly linear dependency chain. A sequential tail that makes up approximately 40% of the total computational work.
 
-According to Amdahl's Law, the maximum theoretical speedup $S$ is bound by the fraction of the work that is strictly sequential $s$:
-$$S = \frac{1}{s + \frac{1-s}{N}}$$
-
 As the number of threads $N$ approaches infinity, the maximum possible speedup for this DAG approaches exactly $1 / 0.40 = 2.5x$. Factoring in the real-world overhead of memory contention, atomic Compare-And-Swaps (CAS), and thread waking, a plateau of 1.90x is very realistic.
 
 ### Evidence from Idle Times
