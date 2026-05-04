@@ -90,8 +90,8 @@ fn main() {
     let worker_counts = vec![1, 2, 4, 8];
 
     println!("╔══════════════════════════════════════════════════╗");
-    println!("║   Work-Stealing DAG Scheduler — Benchmarks      ║");
-    println!("║   Tensor size: {}x{}                              ║", size, size);
+    println!("║   Work-Stealing DAG Scheduler — Benchmarks       ║");
+    println!("║   Tensor size: {}x{}                             ║", size, size);
     println!("╚══════════════════════════════════════════════════╝");
 
     // --- Diamond DAG ---
