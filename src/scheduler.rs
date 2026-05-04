@@ -7,6 +7,11 @@ use crate::deque::{StealResult, WorkStealingDeque};
 use crate::stats::RunStats;
 use crate::tensor::{self, Tensor, TensorStore};
 
+use rand::Rng;
+
+const MIN_BACKOFF: Duration = Duration::from_micros(1);
+const MAX_BACKOFF: Duration = Duration::from_micros(100);
+
 /// Execute a single DAG node: read inputs from the store, compute,
 /// write the output back to the store.
 fn execute_node(node_id: usize, dag: &ComputeDAG, store: &TensorStore) {
@@ -99,90 +104,102 @@ impl Scheduler {
         let num_workers = self.num_workers;
         let tracker = Arc::new(DagTracker::new(dag));
 
-        // TODO: Implement the work-stealing scheduler.
-        //
-        // HIGH-LEVEL STEPS:
-        //
-        // 1. Create one WorkStealingDeque<usize> per worker (storing node IDs).
-        //    Wrap them in Arc so all threads can access all deques.
-        //
-        //    let deques: Vec<Arc<WorkStealingDeque<usize>>> = (0..num_workers)
-        //        .map(|_| Arc::new(WorkStealingDeque::new()))
-        //        .collect();
-        //
-        // 2. Seed initial ready nodes (round-robin across workers):
-        //
-        //    let ready = tracker.get_ready_nodes();
-        //    for (i, node_id) in ready.into_iter().enumerate() {
-        //        deques[i % num_workers].push(node_id);
-        //    }
-        //
-        // 3. Spawn `num_workers` threads. Each worker runs a loop:
-        //
-        //    loop {
-        //        // Try local pop first (fast path).
-        //        let task = my_deque.pop();
-        
-        //        // If no local task, try stealing from a random victim.
-        //        let task = task.or_else(|| {
-        //            for _ in 0..num_workers {
-        //                let victim = random victim (not self);
-        //                match deques[victim].steal() {
-        //                    StealResult::Success(t) => {
-        //                        steals += 1;
-        //                        return Some(t);
-        //                    }
-        //                    StealResult::Conflict => continue, // retry
-        //                    StealResult::Empty => continue,    // try next
-        //                }
-        //            }
-        //            None
-        //        });
-        
-        //        match task {
-        //            Some(node_id) => {
-        //                // 1.Execute the node.
-        //                execute_node(node_id, dag, store);
-        //                // 2. increment task_done
-                          //code
-        
-        //                // 3 Mark complete 
-        //                let newly_ready = tracker.mark_complete(node_id);
-                          // 4. and newly-ready successors.
-                        //code
-        //                //5. Reset backoff.
-        //                backoff = MIN_BACKOFF;
-        //            }
-        //            None => {
-        //                //6. check if there is nothing to do(all task completed). break the loop
-                          //code
-        //                //7. Exponential backoff.
-        //                std::thread::sleep(backoff);
-        //                backoff = (backoff * 2).min(MAX_BACKOFF);
-        //                idle_time += backoff;
-        //            }
-        //        }
-        //    }
-        //
-        // 4. Join all workers. Collect per-worker stats.
-        //
-        // 5. Build and return RunStats.
+        let deques: Vec<Arc<WorkStealingDeque<usize>>> = (0..num_workers)
+            .map(|_| Arc::new(WorkStealingDeque::new()))
+            .collect();
+
+        // Seed initial ready nodes round-robin.
+        for (i, node_id) in tracker.get_ready_nodes().into_iter().enumerate() {
+            deques[i % num_workers].push(node_id);
+        }
 
         let start = Instant::now();
-
-        // --- YOUR CODE HERE ---
-
-        let total_time = start.elapsed();
-
-        // Placeholder: return empty stats.
-        // Replace with actual collected data.
         let mut stats = RunStats::new(dag.name.clone(), num_workers);
-        stats.total_time = total_time;
         stats.total_tasks = dag.nodes.len();
-        stats
 
-        // --- END YOUR CODE ---
+        // thread::scope lets worker threads borrow dag and store directly
+        // since the scope guarantees all threads finish before it returns.
+        thread::scope(|s| {
+            let handles: Vec<_> = (0..num_workers)
+                .map(|worker_id| {
+                    let tracker = Arc::clone(&tracker);
+                    let deques = &deques;
+                    let my_deque = Arc::clone(&deques[worker_id]);
+
+                    s.spawn(move || {
+                        let mut tasks_done: usize = 0;
+                        let mut steals: usize = 0;
+                        let mut idle_time = Duration::ZERO;
+                        let mut backoff = MIN_BACKOFF;
+
+                        loop {
+                            let task = my_deque.pop().or_else(|| {
+                                let start_victim = random_other(worker_id, num_workers);
+                                for i in 0..num_workers - 1 {
+                                    let victim = (start_victim + i) % num_workers;
+                                    match deques[victim].steal() {
+                                        StealResult::Success(t) => {
+                                            steals += 1;
+                                            return Some(t);
+                                        }
+                                        StealResult::Conflict | StealResult::Empty => {}
+                                    }
+                                }
+                                None
+                            });
+
+                            match task {
+                                Some(node_id) => {
+                                    execute_node(node_id, dag, store);
+                                    tasks_done += 1;
+
+                                    let newly_ready = tracker.mark_complete(node_id);
+                                    for successor in newly_ready {
+                                        my_deque.push(successor);
+                                    }
+
+                                    backoff = MIN_BACKOFF;
+                                }
+                                None => {
+                                    if tracker.all_complete() {
+                                        break;
+                                    }
+                                    thread::sleep(backoff);
+                                    idle_time += backoff;
+                                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                                }
+                            }
+                        }
+
+                        (tasks_done, steals, idle_time)
+                    })
+                })
+                .collect();
+
+            // Join all workers and collect stats.
+            for (worker_id, handle) in handles.into_iter().enumerate() {
+                let (tasks_done, steals, idle_time) = handle.join().expect("worker panicked");
+                stats.tasks_per_worker[worker_id] = tasks_done;
+                stats.steals_per_worker[worker_id] = steals;
+                stats.idle_time_per_worker[worker_id] = idle_time;
+            }
+        });
+
+        stats.total_time = start.elapsed();
+        stats
     }
+}
+
+fn random_other(self_id: usize, num_workers: usize) -> usize {
+    if num_workers == 1 {
+        return 0;
+    }
+    let mut rng = rand::thread_rng();
+    let mut v = rng.gen_range(0..num_workers);
+    if v == self_id {
+        v = (v + 1) % num_workers;
+    }
+    v
 }
 
 #[cfg(test)]

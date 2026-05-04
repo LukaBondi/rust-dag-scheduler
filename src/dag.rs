@@ -252,36 +252,44 @@ impl DagTracker {
     pub fn new(dag: &ComputeDAG) -> Self {
         let n = dag.nodes.len();
 
-        // TODO: Implement DagTracker::new
-        //
-        // Steps:
-        // 1. Create `in_degree`: for each node, count how many deps it has.
-        //    Wrap each count in AtomicUsize::new(count).
-        //
-        // 2. Create `successors`: for each node, an empty Vec.
-        //    Then for each node N, for each dep D in N.deps,
-        //    push N's id into successors[D].
-        //
-        // 3. Create `completed`: Vec of AtomicBool::new(false), one per node.
-        //
-        // 4. completed_count = AtomicUsize::new(0).
-        //
-        // 5. Return Self { in_degree, successors, completed, num_nodes: n, completed_count }.
+        // in_degree[i] = number of deps node i still needs.
+        let in_degree: Vec<AtomicUsize> = dag.nodes
+            .iter()
+            .map(|node| AtomicUsize::new(node.deps.len()))
+            .collect();
 
-        todo!("Implement DagTracker::new")
+        // successors[i] = list of nodes that depend on node i.
+        // Build by inverting the deps lists.
+        let mut successors = vec![Vec::new(); n];
+        for node in &dag.nodes {
+            for &dep in &node.deps {
+                successors[dep].push(node.id);
+            }
+        }
+
+        let completed = (0..n)
+            .map(|_| AtomicBool::new(false))
+            .collect();
+
+        Self {
+            in_degree,
+            successors,
+            completed,
+            num_nodes: n,
+            completed_count: AtomicUsize::new(0),
+        }
     }
 
     /// Return all node IDs whose in-degree is currently 0.
     ///
     /// This is called once at the start to seed the workers' deques.
     pub fn get_ready_nodes(&self) -> Vec<usize> {
-        // TODO: Implement get_ready_nodes
-        //
-        // Iterate over in_degree. For each node whose
-        // in_degree.load(Ordering::Acquire) == 0, include it.
-        // (Input nodes will have in-degree 0.)
-
-        todo!("Implement DagTracker::get_ready_nodes")
+        self.in_degree
+            .iter()
+            .enumerate()
+            .filter(|(_, deg)| deg.load(Ordering::Acquire) == 0)
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Mark a node as complete. Decrement the in-degree of all its
@@ -292,23 +300,18 @@ impl DagTracker {
     /// Multiple workers may call this concurrently for different nodes.
     /// The AtomicUsize::fetch_sub ensures correctness without locks.
     pub fn mark_complete(&self, node_id: usize) -> Vec<usize> {
-        // TODO: Implement mark_complete
-        //
-        // Steps:
-        // 1. Mark this node as completed:
-        //    self.completed[node_id].store(true, Ordering::Release);
-        //    self.completed_count.fetch_add(1, Ordering::AcqRel);
-        //
-        // 2. For each successor S in self.successors[node_id]:
-        //    let prev = self.in_degree[S].fetch_sub(1, Ordering::AcqRel);
-        //    if prev == 1, then S just became ready — add it to the result.
-        //
-        //    KEY INSIGHT: fetch_sub returns the PREVIOUS value.
-        //    If prev was 1, that means it's now 0 → ready.
-        //
-        // 3. Return the newly-ready successor IDs.
+        self.completed[node_id].store(true, Ordering::Release);
+        self.completed_count.fetch_add(1, Ordering::AcqRel);
 
-        todo!("Implement DagTracker::mark_complete")
+        self.successors[node_id]
+            .iter()
+            .filter_map(|&s| {
+                // fetch_sub returns the PREVIOUS value.
+                // If prev == 1, the counter just hit 0 → newly ready.
+                let prev = self.in_degree[s].fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 { Some(s) } else { None }
+            })
+            .collect()
     }
 
     /// Returns true when every node in the DAG has been completed.
